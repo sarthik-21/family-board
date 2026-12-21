@@ -1,0 +1,79 @@
+export type Member = { id: number; name: string; avatar: string; colour: string; role: "parent" | "kid"; email?: string | null };
+export type Task = { id: number; title: string; icon: string; stars: number; time_of_day: string; days: string; done?: number; member_id?: number; member_name?: string };
+export type Reward = { id: number; title: string; icon: string; cost: number };
+export type CalEvent = { id: number; title: string; notes: string | null; start_at: string; end_at: string | null; all_day: number; remind_minutes: number | null; reminder_sent_at: string | null };
+export type Contrib = { member_id: number; pct: number };
+export type Goal = { id: number; category_id: number; text: string; target_month: string | null; pct: number; contrib: Contrib[] };
+export type GoalCategory = { id: number; member_id: number | null; name: string; sort_order: number; goals: Goal[] };
+export type GoalBoard = { year: number; categories: GoalCategory[] };
+export type Today = { date: string; tasks: Task[]; balance: number };
+
+const PIN_KEY = "fb_parent_pin";
+
+export function getPin(): string | null {
+  try {
+    return sessionStorage.getItem(PIN_KEY);
+  } catch {
+    return memPin;
+  }
+}
+let memPin: string | null = null;
+export function setPin(pin: string | null) {
+  memPin = pin;
+  try {
+    if (pin) sessionStorage.setItem(PIN_KEY, pin);
+    else sessionStorage.removeItem(PIN_KEY);
+  } catch {
+    /* storage unavailable: keep in memory */
+  }
+}
+
+async function req<T>(method: string, path: string, body?: unknown, pin?: string | null): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const p = pin ?? getPin();
+  if (p) headers["x-parent-pin"] = p;
+  const res = await fetch(`/api${path}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  return data as T;
+}
+
+export const api = {
+  members: () => req<Member[]>("GET", "/members"),
+  today: (memberId: number) => req<Today>("GET", `/today/${memberId}`),
+  complete: (taskId: number) => req<{ balance: number }>("POST", `/complete/${taskId}`),
+  uncomplete: (taskId: number) => req<{ balance: number }>("DELETE", `/complete/${taskId}`),
+  rewards: () => req<Reward[]>("GET", "/rewards"),
+  events: (from: string, to: string) =>
+    req<CalEvent[]>("GET", `/events?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`),
+
+  checkPin: (pin: string) => req<{ ok: true }>("POST", "/pin/check", undefined, pin),
+  redeem: (member_id: number, reward_id: number, pin: string) =>
+    req<{ balance: number }>("POST", "/redeem", { member_id, reward_id }, pin),
+
+  adminMembers: () => req<Member[]>("GET", "/admin/members"),
+  addMember: (m: Partial<Member>) => req("POST", "/members", m),
+  deleteMember: (id: number) => req("DELETE", `/members/${id}`),
+  adminTasks: () => req<Task[]>("GET", "/admin/tasks"),
+  addTask: (t: Partial<Task> & { member_id: number }) => req("POST", "/tasks", t),
+  deleteTask: (id: number) => req("DELETE", `/tasks/${id}`),
+  addReward: (r: Partial<Reward>) => req("POST", "/rewards", r),
+  deleteReward: (id: number) => req("DELETE", `/rewards/${id}`),
+  addEvent: (e: { title: string; notes?: string; start_at: string; all_day?: boolean; remind_minutes?: number | null }) =>
+    req("POST", "/events", e),
+  deleteEvent: (id: number) => req("DELETE", `/events/${id}`),
+
+  // yearly goals
+  goalYears: () => req<number[]>("GET", "/goal-years"),
+  goals: (year: number) => req<GoalBoard>("GET", `/goals/${year}`),
+  initYear: (year: number) => req("POST", `/goals/${year}/init`),
+  carryOver: (year: number) => req<{ copied: number }>("POST", `/goals/${year}/carry-over`),
+  addCategory: (year: number, member_id: number | null, name: string) => req("POST", "/goal-categories", { year, member_id, name }),
+  renameCategory: (id: number, name: string) => req("PATCH", `/goal-categories/${id}`, { name }),
+  deleteCategory: (id: number) => req("DELETE", `/goal-categories/${id}`),
+  addGoal: (category_id: number, text: string, target_month: string | null) => req("POST", "/goals", { category_id, text, target_month }),
+  updateGoal: (id: number, patch: { text?: string; target_month?: string | null; pct?: number }) => req("PATCH", `/goals/${id}`, patch),
+  deleteGoal: (id: number) => req("DELETE", `/goals/${id}`),
+  setContrib: (id: number, list: Contrib[]) => req("PUT", `/goals/${id}/contrib`, list),
+};

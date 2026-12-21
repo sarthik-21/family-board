@@ -1,0 +1,32 @@
+{
+  "name": "family-board",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:api": "vite build && wrangler dev",
+    "build": "npm run typecheck && vite build",
+    "typecheck": "tsc -p tsconfig.json && tsc -p worker/tsconfig.json",
+    "db:migrate:local": "wrangler d1 migrations apply family-board --local",
+    "db:migrate:remote": "wrangler d1 migrations apply family-board --remote",
+    "db:seed:local": "wrangler d1 execute family-board --local --file=./seed.sql",
+    "deploy": "npm run build && wrangler deploy"
+  },
+  "dependencies": {
+    "graphql": "^16.15.0",
+    "graphql-ws": "^5.16.2",
+    "hono": "^4.6.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20241205.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11",
+    "wrangler": "^4.176.0"
+  }
+}
