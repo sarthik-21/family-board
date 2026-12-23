@@ -16,7 +16,7 @@ const MAX_ATTEMPTS = 3;
 
 /**
  * Runs from the cron trigger. Finds events whose reminder time has passed,
- * emails every parent with an email address, then marks the event as sent
+ * emails the members picked for it (or every parent with an email), then marks the event as sent
  * so it is never sent twice.
  */
 export async function sendDueReminders(env: Env): Promise<void> {
@@ -37,13 +37,19 @@ export async function sendDueReminders(env: Env): Promise<void> {
   const { results: parents } = await env.DB.prepare(
     "SELECT email FROM members WHERE role = 'parent' AND email IS NOT NULL AND email != ''"
   ).all<{ email: string }>();
-  const recipients = parents.map((p) => p.email);
-  if (!recipients.length) {
-    console.warn("Reminders due but no parent emails configured");
-    return;
-  }
+  const picked = env.DB.prepare(
+    `SELECT m.email FROM event_reminder_recipients r JOIN members m ON m.id = r.member_id
+      WHERE r.event_id = ? AND m.email IS NOT NULL AND m.email != ''`
+  );
 
   for (const ev of due) {
+    // Chosen members for this event; events without a choice go to every parent
+    const { results: chosen } = await picked.bind(ev.id).all<{ email: string }>();
+    const recipients = [...new Set((chosen.length ? chosen : parents).map((p) => p.email))];
+    if (!recipients.length) {
+      console.warn(`Reminder due for event ${ev.id} but nobody has an email`);
+      continue;
+    }
     try {
       for (const to of recipients) {
         await env.EMAIL.send(new EmailMessage(env.EMAIL_FROM, to, buildMime(env, to, ev)));

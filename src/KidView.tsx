@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
-import { api, type Member, type Reward, type Today } from "./api";
-import { BOARD_SUB, TODAY_SUB, useLiveStatus, useSubscription, type GqlToday } from "./live";
+import { useCallback, useEffect, useState, type MouseEvent } from "react";
+import { api, type Member, type Today } from "./api";
+import { buzz, confetti, playDing, playFanfare, setSoundOn, soundOn } from "./celebrate";
+import { TODAY_SUB, useLiveStatus, useSubscription, type GqlToday } from "./live";
 
 const SECTIONS: { key: string; label: string }[] = [
   { key: "morning", label: "🌅 Morning" },
@@ -12,16 +13,13 @@ const SECTIONS: { key: string; label: string }[] = [
 export default function KidView({ kids }: { kids: Member[] }) {
   const [kidId, setKidId] = useState<number | null>(null);
   const [today, setToday] = useState<Today | null>(null);
-  const [rewards, setRewards] = useState<Reward[]>([]);
   const [burst, setBurst] = useState<number | null>(null);
+  const [sound, setSound] = useState(soundOn);
   const [msg, setMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (kidId === null && kids.length) setKidId(kids[0].id);
   }, [kids, kidId]);
-
-  const loadRewards = useCallback(() => { api.rewards().then(setRewards).catch(() => {}); }, []);
-  useEffect(loadRewards, [loadRewards]);
 
   // Live: server pushes this kid's tasks + stars on subscribe, on every change, and after midnight
   useSubscription<GqlToday>(TODAY_SUB, kidId === null ? null : { memberId: kidId }, ({ todayChanged: t }) => {
@@ -32,7 +30,6 @@ export default function KidView({ kids }: { kids: Member[] }) {
       tasks: t.tasks.map((x) => ({ id: x.id, title: x.title, icon: x.icon, stars: x.stars, time_of_day: x.timeOfDay, days: "", done: x.done ? 1 : 0 })),
     });
   });
-  useSubscription(BOARD_SUB, { kinds: ["REWARDS"] }, loadRewards);
   const live = useLiveStatus();
 
   // REST fallback, only used to recover after an error
@@ -46,32 +43,26 @@ export default function KidView({ kids }: { kids: Member[] }) {
 
   const kid = kids.find((k) => k.id === kidId) ?? kids[0];
 
-  async function toggle(taskId: number, done: boolean) {
+  async function toggle(taskId: number, done: boolean, ev: MouseEvent<HTMLButtonElement>) {
     if (!today) return;
-    setToday({ ...today, tasks: today.tasks.map((t) => (t.id === taskId ? { ...t, done: done ? 0 : 1 } : t)) });
+    const tasksNow = today.tasks.map((t) => (t.id === taskId ? { ...t, done: done ? 0 : 1 } : t));
+    setToday({ ...today, tasks: tasksNow });
+    if (!done) {
+      // Celebrate straight away, inside the tap (needed for sound on phones)
+      const r = ev.currentTarget.getBoundingClientRect();
+      const allDone = tasksNow.every((t) => t.done);
+      if (allDone) { playFanfare(); confetti(0, 0, true); buzz([60, 40, 60, 40, 120]); setMsg(`🏆 Amazing, ${kid.name}! Everything done today!`); }
+      else { playDing(); buzz(40); }
+      confetti(r.left + r.width / 2, r.top + r.height / 2);
+      setBurst(taskId);
+      setTimeout(() => setBurst(null), 900);
+    }
     try {
       const r = done ? await api.uncomplete(taskId) : await api.complete(taskId);
       setToday((prev) => (prev ? { ...prev, balance: r.balance } : prev));
-      if (!done) {
-        setBurst(taskId);
-        setTimeout(() => setBurst(null), 900);
-      }
     } catch (e) {
       setMsg((e as Error).message);
       load();
-    }
-  }
-
-  async function redeem(reward: Reward) {
-    if (!today || today.balance < reward.cost) return;
-    const pin = window.prompt(`Parent PIN to give "${reward.title}" for ${reward.cost} ⭐`);
-    if (!pin) return;
-    try {
-      const r = await api.redeem(kid.id, reward.id, pin);
-      setToday({ ...today, balance: r.balance });
-      setMsg(`🎉 ${kid.name} got ${reward.title}!`);
-    } catch (e) {
-      setMsg((e as Error).message);
     }
   }
 
@@ -104,7 +95,8 @@ export default function KidView({ kids }: { kids: Member[] }) {
             <div className="bar"><div style={{ width: tasks.length ? `${(doneCount / tasks.length) * 100}%` : 0 }} /></div>
           </div>
         </div>
-        <div className="balance">⭐ {today?.balance ?? 0}</div>
+        <div className="balance">⭐ {today?.balance ?? 0}<small>this month</small></div>
+        <button className="sound-btn" onClick={() => { setSoundOn(!sound); setSound(!sound); }} aria-label={sound ? "Sound off" : "Sound on"}>{sound ? "🔊" : "🔇"}</button>
         <span className={`live-dot ${live}`} title={live === "live" ? "Live" : live === "connecting" ? "Connecting…" : "Offline, reconnecting"} />
       </div>
 
@@ -120,12 +112,12 @@ export default function KidView({ kids }: { kids: Member[] }) {
             <h2>{label}</h2>
             <div className="task-grid">
               {list.map((t) => (
-                <button key={t.id} className={`task-card ${t.done ? "done" : ""}`} onClick={() => toggle(t.id, !!t.done)}>
+                <button key={t.id} className={`task-card ${t.done ? "done" : ""}`} onClick={(e) => toggle(t.id, !!t.done, e)} aria-pressed={!!t.done}>
                   <span className="task-icon">{t.icon}</span>
                   <span className="task-title">{t.title}</span>
                   <span className="task-stars">{"⭐".repeat(Math.min(t.stars, 5))}</span>
                   {t.done ? <span className="check">✔</span> : null}
-                  {burst === t.id && <span className="burst">⭐</span>}
+                  {burst === t.id && <><span className="burst">⭐</span><span className="plus">+{t.stars}</span></>}
                 </button>
               ))}
             </div>
@@ -133,23 +125,6 @@ export default function KidView({ kids }: { kids: Member[] }) {
         );
       })}
 
-      {rewards.length > 0 && (
-        <section>
-          <h2>🎁 Rewards</h2>
-          <div className="reward-row">
-            {rewards.map((r) => {
-              const can = (today?.balance ?? 0) >= r.cost;
-              return (
-                <button key={r.id} className={`reward-card ${can ? "can" : ""}`} onClick={() => redeem(r)} disabled={!can}>
-                  <span className="task-icon">{r.icon}</span>
-                  <span>{r.title}</span>
-                  <span className="cost">{r.cost} ⭐</span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
     </div>
   );
 }

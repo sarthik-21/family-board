@@ -4,7 +4,8 @@ import { sendDueReminders } from "./reminders";
 import { localDate } from "./time";
 import { goalRoutes } from "./goals";
 import { LiveHub, publish, type ChangeKind } from "./live";
-import { getToday, starBalance } from "./today";
+import { getToday, monthStars } from "./today";
+import { getHistory } from "./history";
 
 export { LiveHub };
 
@@ -57,6 +58,17 @@ app.get("/today/:memberId", async (c) => {
   return c.json(await getToday(c.env.DB, c.env.TZ, Number(c.req.param("memberId"))));
 });
 
+// Task history for one kid between two local dates (max ~3 months)
+app.get("/history/:memberId", async (c) => {
+  const re = /^\d{4}-\d{2}-\d{2}$/;
+  const today = localDate(c.env.TZ);
+  const to = re.test(c.req.query("to") ?? "") ? c.req.query("to")! : today;
+  let from = re.test(c.req.query("from") ?? "") ? c.req.query("from")! : to;
+  const min = new Date(Date.parse(`${to}T12:00:00Z`) - 92 * 864e5).toISOString().slice(0, 10);
+  if (from < min) from = min;
+  return c.json(await getHistory(c.env.DB, c.env.TZ, Number(c.req.param("memberId")), from, to));
+});
+
 // GraphQL subscriptions (WebSocket) -> the LiveHub Durable Object
 app.get("/graphql", (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") {
@@ -79,7 +91,7 @@ app.post("/complete/:taskId", async (c) => {
     .bind(task.id, task.member_id, localDate(c.env.TZ), task.stars)
     .run();
   notifyToday(c, task.member_id);
-  return c.json({ balance: await starBalance(c.env.DB, task.member_id) });
+  return c.json({ balance: await monthStars(c.env.DB, c.env.TZ, task.member_id) });
 });
 
 // Undo today's tick
@@ -93,7 +105,7 @@ app.delete("/complete/:taskId", async (c) => {
     .bind(taskId, localDate(c.env.TZ))
     .run();
   notifyToday(c, task.member_id);
-  return c.json({ balance: await starBalance(c.env.DB, task.member_id) });
+  return c.json({ balance: await monthStars(c.env.DB, c.env.TZ, task.member_id) });
 });
 
 app.get("/rewards", async (c) => {
@@ -107,8 +119,9 @@ app.get("/events", async (c) => {
   const from = c.req.query("from") ?? new Date().toISOString();
   const to = c.req.query("to") ?? new Date(Date.now() + 14 * 864e5).toISOString();
   const { results } = await c.env.DB.prepare(
-    `SELECT id, title, notes, start_at, end_at, all_day, remind_minutes, reminder_sent_at
-       FROM events WHERE start_at >= ? AND start_at < ? ORDER BY start_at`
+    `SELECT e.id, e.title, e.notes, e.start_at, e.end_at, e.all_day, e.remind_minutes, e.reminder_sent_at,
+            (SELECT GROUP_CONCAT(member_id) FROM event_reminder_recipients r WHERE r.event_id = e.id) AS remind_to
+       FROM events e WHERE e.start_at >= ? AND e.start_at < ? ORDER BY e.start_at`
   )
     .bind(from, to)
     .all();
@@ -133,6 +146,22 @@ app.post("/members", parentOnly, async (c) => {
     .first();
   notifyChange(c, "MEMBERS");
   return c.json(r, 201);
+});
+
+app.patch("/members/:id", parentOnly, async (c) => {
+  const b = await c.req.json<{ email?: string | null; colour?: string; name?: string; avatar?: string }>();
+  const sets: string[] = [];
+  const vals: (string | null)[] = [];
+  if ("email" in b) {
+    const email = b.email?.trim() || null;
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return c.json({ error: "That email doesn't look right" }, 400);
+    sets.push("email = ?"); vals.push(email);
+  }
+  for (const k of ["colour", "name", "avatar"] as const) if (b[k]?.trim()) { sets.push(`${k} = ?`); vals.push(b[k]!.trim()); }
+  if (!sets.length) return c.json({ ok: true });
+  await c.env.DB.prepare(`UPDATE members SET ${sets.join(", ")} WHERE id = ?`).bind(...vals, Number(c.req.param("id"))).run();
+  notifyChange(c, "MEMBERS");
+  return c.json({ ok: true });
 });
 
 app.delete("/members/:id", parentOnly, async (c) => {
@@ -164,6 +193,25 @@ app.post("/tasks", parentOnly, async (c) => {
   return c.json(r, 201);
 });
 
+app.patch("/tasks/:id", parentOnly, async (c) => {
+  const id = Number(c.req.param("id"));
+  const b = await c.req.json<{ member_id?: number; title?: string; icon?: string; stars?: number; days?: string; time_of_day?: string }>();
+  const old = await c.env.DB.prepare("SELECT member_id FROM tasks WHERE id = ? AND active = 1").bind(id).first<{ member_id: number }>();
+  if (!old) return c.json({ error: "Task not found" }, 404);
+  if (b.title !== undefined && !b.title.trim()) return c.json({ error: "title required" }, 400);
+  if (b.days !== undefined && !/^[0-6](,[0-6])*$/.test(b.days)) return c.json({ error: "pick at least one day" }, 400);
+  if (b.time_of_day !== undefined && !["morning", "afternoon", "evening", "anytime"].includes(b.time_of_day)) return c.json({ error: "bad time of day" }, 400);
+  const sets: string[] = [];
+  const vals: (string | number)[] = [];
+  for (const k of ["member_id", "title", "icon", "stars", "days", "time_of_day"] as const) {
+    const v = b[k];
+    if (v !== undefined) { sets.push(`${k} = ?`); vals.push(typeof v === "string" ? v.trim() : v); }
+  }
+  if (sets.length) await c.env.DB.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`).bind(...vals, id).run();
+  for (const m of new Set([old.member_id, b.member_id ?? old.member_id])) { notifyToday(c, m); notifyChange(c, "TASKS", m); }
+  return c.json({ ok: true });
+});
+
 // Soft delete keeps star history intact
 app.delete("/tasks/:id", parentOnly, async (c) => {
   const t = await c.env.DB.prepare("UPDATE tasks SET active = 0 WHERE id = ? RETURNING member_id")
@@ -192,24 +240,51 @@ app.delete("/rewards/:id", parentOnly, async (c) => {
   return c.json({ ok: true });
 });
 
+// Monthly rewards: each kid's stars this month + which rewards are already given
+app.get("/admin/rewards-progress", parentOnly, async (c) => {
+  const month = localDate(c.env.TZ).slice(0, 7);
+  const db = c.env.DB;
+  const [{ results: kids }, { results: given }] = await Promise.all([
+    db.prepare(
+      `SELECT m.id, m.name, m.avatar, m.colour,
+              COALESCE((SELECT SUM(stars) FROM task_completions tc WHERE tc.member_id = m.id AND tc.date LIKE ?1), 0) AS stars
+         FROM members m WHERE m.role = 'kid' ORDER BY m.name`
+    ).bind(`${month}-%`).all<{ id: number; name: string; avatar: string; colour: string; stars: number }>(),
+    db.prepare("SELECT reward_id, member_id FROM redemptions WHERE month = ?").bind(month).all<{ reward_id: number; member_id: number }>(),
+  ]);
+  return c.json({ month, kids: kids.map((k) => ({ ...k, given: given.filter((g) => g.member_id === k.id).map((g) => g.reward_id) })) });
+});
+
 app.post("/redeem", parentOnly, async (c) => {
   const b = await c.req.json<{ member_id: number; reward_id: number }>();
   const reward = await c.env.DB.prepare("SELECT id, cost FROM rewards WHERE id = ? AND active = 1")
     .bind(b.reward_id)
     .first<{ id: number; cost: number }>();
   if (!reward) return c.json({ error: "Reward not found" }, 404);
-  const balance = await starBalance(c.env.DB, b.member_id);
-  if (balance < reward.cost) return c.json({ error: "Not enough stars yet" }, 400);
-  await c.env.DB.prepare("INSERT INTO redemptions (reward_id, member_id, cost) VALUES (?, ?, ?)")
-    .bind(reward.id, b.member_id, reward.cost)
-    .run();
-  notifyToday(c, b.member_id);
-  return c.json({ balance: balance - reward.cost });
+  const stars = await monthStars(c.env.DB, c.env.TZ, b.member_id);
+  if (stars < reward.cost) return c.json({ error: "Not enough stars this month yet" }, 400);
+  const month = localDate(c.env.TZ).slice(0, 7);
+  const r = await c.env.DB.prepare(
+    "INSERT INTO redemptions (reward_id, member_id, cost, month) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING"
+  ).bind(reward.id, b.member_id, reward.cost, month).run();
+  if (!r.meta.changes) return c.json({ error: "Already given this month" }, 409);
+  notifyChange(c, "REWARDS");
+  return c.json({ ok: true });
+});
+
+// Undo "given" for this month
+app.delete("/redeem", parentOnly, async (c) => {
+  const b = await c.req.json<{ member_id: number; reward_id: number }>();
+  await c.env.DB.prepare("DELETE FROM redemptions WHERE reward_id = ? AND member_id = ? AND month = ?")
+    .bind(b.reward_id, b.member_id, localDate(c.env.TZ).slice(0, 7)).run();
+  notifyChange(c, "REWARDS");
+  return c.json({ ok: true });
 });
 
 app.post("/events", parentOnly, async (c) => {
   const b = await c.req.json<{
     title: string; notes?: string; start_at: string; end_at?: string; all_day?: boolean; remind_minutes?: number | null;
+    remind_to?: number[];
   }>();
   if (!b.title || !b.start_at || isNaN(Date.parse(b.start_at))) return c.json({ error: "title and start_at required" }, 400);
   const r = await c.env.DB.prepare(
@@ -224,9 +299,36 @@ app.post("/events", parentOnly, async (c) => {
       b.all_day ? 1 : 0,
       b.remind_minutes ?? null
     )
-    .first();
+    .first<{ id: number }>();
+  const to = b.remind_minutes != null && Array.isArray(b.remind_to) ? b.remind_to.filter(Number.isInteger) : [];
+  if (r && to.length) {
+    const ins = c.env.DB.prepare("INSERT OR IGNORE INTO event_reminder_recipients (event_id, member_id) VALUES (?, ?)");
+    await c.env.DB.batch(to.map((m) => ins.bind(r.id, m)));
+  }
   notifyChange(c, "EVENTS");
   return c.json(r, 201);
+});
+
+app.patch("/events/:id", parentOnly, async (c) => {
+  const id = Number(c.req.param("id"));
+  const b = await c.req.json<{
+    title: string; notes?: string; start_at: string; all_day?: boolean; remind_minutes?: number | null; remind_to?: number[];
+  }>();
+  if (!b.title || !b.start_at || isNaN(Date.parse(b.start_at))) return c.json({ error: "title and start_at required" }, 400);
+  const db = c.env.DB;
+  const to = b.remind_minutes != null && Array.isArray(b.remind_to) ? b.remind_to.filter(Number.isInteger) : [];
+  const ins = db.prepare("INSERT OR IGNORE INTO event_reminder_recipients (event_id, member_id) VALUES (?, ?)");
+  // Any edit re-arms the reminder so a moved event still gets its email
+  await db.batch([
+    db.prepare(
+      `UPDATE events SET title = ?, notes = ?, start_at = ?, all_day = ?, remind_minutes = ?,
+              reminder_sent_at = NULL, reminder_attempts = 0 WHERE id = ?`
+    ).bind(b.title, b.notes || null, new Date(b.start_at).toISOString(), b.all_day ? 1 : 0, b.remind_minutes ?? null, id),
+    db.prepare("DELETE FROM event_reminder_recipients WHERE event_id = ?").bind(id),
+    ...to.map((m) => ins.bind(id, m)),
+  ]);
+  notifyChange(c, "EVENTS");
+  return c.json({ ok: true });
 });
 
 app.delete("/events/:id", parentOnly, async (c) => {

@@ -4,9 +4,10 @@ import KidView from "./KidView";
 import CalendarView from "./CalendarView";
 import ParentView from "./ParentView";
 import GoalsView from "./GoalsView";
+import HistoryView from "./HistoryView";
 import { BOARD_SUB, useSubscription } from "./live";
 
-type Tab = "kids" | "calendar" | "goals" | "parent";
+type Tab = "kids" | "history" | "calendar" | "goals" | "parent";
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("kids");
@@ -36,6 +37,7 @@ export default function App() {
         </div>
         <nav className="tabs">
           <button className={tab === "kids" ? "active" : ""} onClick={() => setTab("kids")}>⭐ Tasks</button>
+          <button className={tab === "history" ? "active" : ""} onClick={() => setTab("history")}>📜 History</button>
           <button className={tab === "calendar" ? "active" : ""} onClick={() => setTab("calendar")}>📅 Calendar</button>
           <button className={tab === "goals" ? "active" : ""} onClick={() => setTab("goals")}>🎯 Goals</button>
           <button className={tab === "parent" ? "active" : ""} onClick={() => setTab("parent")}>🔒 Parents</button>
@@ -46,6 +48,7 @@ export default function App() {
 
       <main>
         {tab === "kids" && <KidView kids={kids} />}
+        {tab === "history" && <HistoryView kids={kids} />}
         {tab === "calendar" && <CalendarView />}
         {tab === "goals" && <GoalsView members={members} />}
         {tab === "parent" && <ParentView onMembersChanged={loadMembers} />}

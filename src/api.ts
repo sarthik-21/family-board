@@ -1,11 +1,19 @@
 export type Member = { id: number; name: string; avatar: string; colour: string; role: "parent" | "kid"; email?: string | null };
 export type Task = { id: number; title: string; icon: string; stars: number; time_of_day: string; days: string; done?: number; member_id?: number; member_name?: string };
 export type Reward = { id: number; title: string; icon: string; cost: number };
-export type CalEvent = { id: number; title: string; notes: string | null; start_at: string; end_at: string | null; all_day: number; remind_minutes: number | null; reminder_sent_at: string | null };
+export type CalEvent = { id: number; title: string; notes: string | null; start_at: string; end_at: string | null; all_day: number; remind_minutes: number | null; reminder_sent_at: string | null; remind_to: string | null };
 export type Contrib = { member_id: number; pct: number };
 export type Goal = { id: number; category_id: number; text: string; target_month: string | null; pct: number; contrib: Contrib[] };
 export type GoalCategory = { id: number; member_id: number | null; name: string; sort_order: number; goals: Goal[] };
 export type GoalBoard = { year: number; categories: GoalCategory[] };
+export type EventInput = { title: string; notes?: string; start_at: string; all_day?: boolean; remind_minutes?: number | null; remind_to?: number[] };
+export type RewardsProgress = { month: string; kids: { id: number; name: string; avatar: string; colour: string; stars: number; given: number[] }[] };
+export type HistoryDay = {
+  date: string;
+  done: { task_id: number; title: string; icon: string; stars: number; time_of_day: string }[];
+  missed: { task_id: number; title: string; icon: string; time_of_day: string }[];
+  stars: number;
+};
 export type Today = { date: string; tasks: Task[]; balance: number };
 
 const PIN_KEY = "fb_parent_pin";
@@ -44,24 +52,29 @@ export const api = {
   today: (memberId: number) => req<Today>("GET", `/today/${memberId}`),
   complete: (taskId: number) => req<{ balance: number }>("POST", `/complete/${taskId}`),
   uncomplete: (taskId: number) => req<{ balance: number }>("DELETE", `/complete/${taskId}`),
+  history: (memberId: number, from: string, to: string) => req<HistoryDay[]>("GET", `/history/${memberId}?from=${from}&to=${to}`),
   rewards: () => req<Reward[]>("GET", "/rewards"),
   events: (from: string, to: string) =>
     req<CalEvent[]>("GET", `/events?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`),
 
   checkPin: (pin: string) => req<{ ok: true }>("POST", "/pin/check", undefined, pin),
-  redeem: (member_id: number, reward_id: number, pin: string) =>
-    req<{ balance: number }>("POST", "/redeem", { member_id, reward_id }, pin),
+  rewardsProgress: () => req<RewardsProgress>("GET", "/admin/rewards-progress"),
+  giveReward: (member_id: number, reward_id: number) => req("POST", "/redeem", { member_id, reward_id }),
+  ungiveReward: (member_id: number, reward_id: number) => req("DELETE", "/redeem", { member_id, reward_id }),
 
   adminMembers: () => req<Member[]>("GET", "/admin/members"),
   addMember: (m: Partial<Member>) => req("POST", "/members", m),
+  updateMember: (id: number, patch: Partial<Pick<Member, "email" | "colour" | "name" | "avatar">>) => req("PATCH", `/members/${id}`, patch),
   deleteMember: (id: number) => req("DELETE", `/members/${id}`),
   adminTasks: () => req<Task[]>("GET", "/admin/tasks"),
   addTask: (t: Partial<Task> & { member_id: number }) => req("POST", "/tasks", t),
+  updateTask: (id: number, t: Partial<Task>) => req("PATCH", `/tasks/${id}`, t),
   deleteTask: (id: number) => req("DELETE", `/tasks/${id}`),
   addReward: (r: Partial<Reward>) => req("POST", "/rewards", r),
   deleteReward: (id: number) => req("DELETE", `/rewards/${id}`),
-  addEvent: (e: { title: string; notes?: string; start_at: string; all_day?: boolean; remind_minutes?: number | null }) =>
+  addEvent: (e: EventInput) =>
     req("POST", "/events", e),
+  updateEvent: (id: number, e: EventInput) => req("PATCH", `/events/${id}`, e),
   deleteEvent: (id: number) => req("DELETE", `/events/${id}`),
 
   // yearly goals
@@ -69,10 +82,10 @@ export const api = {
   goals: (year: number) => req<GoalBoard>("GET", `/goals/${year}`),
   initYear: (year: number) => req("POST", `/goals/${year}/init`),
   carryOver: (year: number) => req<{ copied: number }>("POST", `/goals/${year}/carry-over`),
-  addCategory: (year: number, member_id: number | null, name: string) => req("POST", "/goal-categories", { year, member_id, name }),
+  addCategory: (year: number, member_id: number | null, name: string) => req<{ id: number }>("POST", "/goal-categories", { year, member_id, name }),
   renameCategory: (id: number, name: string) => req("PATCH", `/goal-categories/${id}`, { name }),
   deleteCategory: (id: number) => req("DELETE", `/goal-categories/${id}`),
-  addGoal: (category_id: number, text: string, target_month: string | null) => req("POST", "/goals", { category_id, text, target_month }),
+  addGoal: (category_id: number, text: string, target_month: string | null) => req<{ id: number }>("POST", "/goals", { category_id, text, target_month }),
   updateGoal: (id: number, patch: { text?: string; target_month?: string | null; pct?: number }) => req("PATCH", `/goals/${id}`, patch),
   deleteGoal: (id: number) => req("DELETE", `/goals/${id}`),
   setContrib: (id: number, list: Contrib[]) => req("PUT", `/goals/${id}/contrib`, list),

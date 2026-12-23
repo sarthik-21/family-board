@@ -3,6 +3,8 @@
 	"name": "family-board",
 	"main": "worker/index.ts",
 	"compatibility_date": "2024-12-01",
+	"workers_dev": true,
+	"preview_urls": true,
 	// React app (built by Vite) served as static assets; /api/* goes to the Worker
 	"assets": {
 		"directory": "./dist",

@@ -3,19 +3,16 @@ import { localDate, localWeekday } from "./time";
 export type TodayTask = { id: number; title: string; icon: string; stars: number; time_of_day: string; days: string; done: number };
 export type Today = { date: string; tasks: TodayTask[]; balance: number };
 
-export async function starBalance(db: D1Database, memberId: number): Promise<number> {
+/** Stars earned this month (Melbourne). Rewards are monthly goals, so giving one doesn't spend stars. */
+export async function monthStars(db: D1Database, tz: string, memberId: number): Promise<number> {
   const row = await db
-    .prepare(
-      `SELECT
-         COALESCE((SELECT SUM(stars) FROM task_completions WHERE member_id = ?1), 0)
-       - COALESCE((SELECT SUM(cost)  FROM redemptions      WHERE member_id = ?1), 0) AS balance`
-    )
-    .bind(memberId)
-    .first<{ balance: number }>();
-  return row?.balance ?? 0;
+    .prepare("SELECT COALESCE(SUM(stars), 0) AS n FROM task_completions WHERE member_id = ?1 AND date LIKE ?2")
+    .bind(memberId, `${localDate(tz).slice(0, 7)}-%`)
+    .first<{ n: number }>();
+  return row?.n ?? 0;
 }
 
-/** A kid's tasks for today (Melbourne date) with done flags, plus star balance */
+/** A kid's tasks for today (Melbourne date) with done flags, plus stars earned this month */
 export async function getToday(db: D1Database, tz: string, memberId: number): Promise<Today> {
   const date = localDate(tz);
   const weekday = String(localWeekday(tz));
@@ -32,5 +29,5 @@ export async function getToday(db: D1Database, tz: string, memberId: number): Pr
     .bind(memberId, date)
     .all<TodayTask>();
   const tasks = results.filter((t) => t.days.split(",").includes(weekday));
-  return { date, tasks, balance: await starBalance(db, memberId) };
+  return { date, tasks, balance: await monthStars(db, tz, memberId) };
 }
