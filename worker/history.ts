@@ -20,8 +20,8 @@ export async function getHistory(db: D1Database, tz: string, memberId: number, f
         WHERE tc.member_id = ?1 AND tc.date BETWEEN ?2 AND ?3
         ORDER BY tc.completed_at`
     ).bind(memberId, from, to).all<{ date: string; task_id: number; stars: number; title: string; icon: string; time_of_day: string }>(),
-    db.prepare("SELECT id, title, icon, time_of_day, days, created_at FROM tasks WHERE member_id = ? AND active = 1")
-      .bind(memberId).all<{ id: number; title: string; icon: string; time_of_day: string; days: string; created_at: string }>(),
+    db.prepare("SELECT id, title, icon, time_of_day, days, created_at, end_date FROM tasks WHERE member_id = ? AND active = 1")
+      .bind(memberId).all<{ id: number; title: string; icon: string; time_of_day: string; days: string; created_at: string; end_date: string | null }>(),
   ]);
 
   const today = localDate(tz);
@@ -34,7 +34,7 @@ export async function getHistory(db: D1Database, tz: string, memberId: number, f
     const doneToday = done.filter((x) => x.date === date);
     const doneIds = new Set(doneToday.map((x) => x.task_id));
     const missed = date === today ? [] : tasks
-      .filter((t) => t.days.split(",").includes(weekday) && localDate(tz, new Date(`${t.created_at.replace(" ", "T")}Z`)) <= date && !doneIds.has(t.id))
+      .filter((t) => t.days.split(",").includes(weekday) && (!t.end_date || t.end_date >= date) && localDate(tz, new Date(`${t.created_at.replace(" ", "T")}Z`)) <= date && !doneIds.has(t.id))
       .map((t) => ({ task_id: t.id, title: t.title, icon: t.icon, time_of_day: t.time_of_day }));
     days.push({
       date,

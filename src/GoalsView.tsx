@@ -28,12 +28,21 @@ type Undoable = { label: string; undo: () => Promise<unknown> };
 type Ctx = { year: number; members: Member[]; canEdit: boolean; run: Run; offerUndo: (u: Undoable) => void };
 
 const avg = (a: number[]) => (a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : 0);
-const boardPct = (b: Board) => avg(b.categories.flatMap((c) => c.goals.map((g) => g.pct)));
+const sum = (a: number[]) => a.reduce((x, y) => x + y, 0);
+// A goal's % is its weight in the category; progress = weight of done goals / total weight
+// (falls back to counting goals when no weights are set)
+function catPct(goals: Goal[]) {
+  if (!goals.length) return 0;
+  const total = sum(goals.map((g) => g.weight));
+  if (!total) return Math.round((goals.filter((g) => g.done).length / goals.length) * 100);
+  return Math.round((sum(goals.filter((g) => g.done).map((g) => g.weight)) / total) * 100);
+}
+const boardPct = (b: Board) => avg(b.categories.filter((c) => c.goals.length).map((c) => catPct(c.goals)));
 const ROLE_TAG: Record<Role, string> = { parent: "Parent", kid: "Kid", family: "Together" };
 
 async function restoreGoal(categoryId: number, g: Goal) {
-  const row = await api.addGoal(categoryId, g.text, g.target_month);
-  if (g.pct) await api.updateGoal(row.id, { pct: g.pct });
+  const row = await api.addGoal(categoryId, g.text, g.target_month, g.weight);
+  if (g.done) await api.updateGoal(row.id, { done: true });
   if (g.contrib.length) await api.setContrib(row.id, g.contrib);
 }
 
@@ -179,7 +188,7 @@ function BoardCard({ board, index, ctx }: { board: Board; index: number; ctx: Ct
   const pct = boardPct(board);
   const q = QUOTES[(index * 3 + year) % QUOTES.length];
   const goals = board.categories.flatMap((c) => c.goals);
-  const done = goals.filter((g) => g.pct >= 100).length;
+  const done = goals.filter((g) => g.done).length;
 
   return (
     <section className={`vb-board role-${board.role}`} style={{ ["--c" as string]: board.colour }}>
@@ -217,15 +226,18 @@ function CategoryCard({ cat, isFamily, ctx }: { cat: GoalCategory; isFamily: boo
   const { year, canEdit, run, offerUndo } = ctx;
   const [text, setText] = useState("");
   const [month, setMonth] = useState("");
+  const [weight, setWeight] = useState("");
   const [renaming, setRenaming] = useState(false);
+  const totalWeight = sum(cat.goals.map((g) => g.weight));
   const [name, setName] = useState(cat.name);
 
   function add(e: FormEvent) {
     e.preventDefault();
     if (!text.trim()) return;
-    run(() => api.addGoal(cat.id, text, month || null));
+    run(() => api.addGoal(cat.id, text, month || null, Number(weight) || 0));
     setText("");
     setMonth("");
+    setWeight("");
   }
 
   function remove() {
@@ -252,7 +264,7 @@ function CategoryCard({ cat, isFamily, ctx }: { cat: GoalCategory; isFamily: boo
         ) : (
           <>
             <h3>{cat.name}</h3>
-            <span className="vb-cat-pct">{avg(cat.goals.map((g) => g.pct))}%</span>
+            <span className="vb-cat-pct" title="Weighted progress">{catPct(cat.goals)}%</span>
             {canEdit && (
               <span className="vb-icons no-print">
                 <button title="Rename" onClick={() => { setName(cat.name); setRenaming(true); }}>✎</button>
@@ -263,12 +275,16 @@ function CategoryCard({ cat, isFamily, ctx }: { cat: GoalCategory; isFamily: boo
         )}
       </div>
       {cat.goals.length === 0 && <p className="vb-muted small">No goals yet.</p>}
+      {canEdit && cat.goals.length > 0 && totalWeight !== 100 && (
+        <p className="vb-weight-warn no-print">Weights add up to {totalWeight}%{totalWeight ? " (progress is scaled to 100)" : " — set a weight on each goal"}</p>
+      )}
       <ul className="vb-goals">
         {cat.goals.map((g) => <GoalRow key={g.id} goal={g} isFamily={isFamily} ctx={ctx} />)}
       </ul>
       {canEdit && (
         <form className="vb-goal-add no-print" onSubmit={add}>
           <input placeholder="Add a goal…" value={text} onChange={(e) => setText(e.target.value)} />
+          <input className="vb-weight-in" type="number" min={0} max={100} step={5} placeholder="%" value={weight} onChange={(e) => setWeight(e.target.value)} aria-label="Weight %" title="Weight in this category (%)" />
           <select value={month} onChange={(e) => setMonth(e.target.value)} aria-label="Target month">
             <option value="">Any time</option>
             {MONTHS.map((m) => <option key={m} value={m}>{m}</option>)}
@@ -282,19 +298,17 @@ function CategoryCard({ cat, isFamily, ctx }: { cat: GoalCategory; isFamily: boo
 
 function GoalRow({ goal, isFamily, ctx }: { goal: Goal; isFamily: boolean; ctx: Ctx }) {
   const { members, canEdit, run, offerUndo } = ctx;
-  const [pct, setPct] = useState(goal.pct);
+  const [done, setDone] = useState(!!goal.done);
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(goal.text);
   const [month, setMonth] = useState(goal.target_month ?? "");
+  const [weight, setWeight] = useState(String(goal.weight || ""));
   const [editingContrib, setEditingContrib] = useState(false);
-  const timer = useRef<number | undefined>(undefined);
-  useEffect(() => setPct(goal.pct), [goal.pct]);
+  useEffect(() => setDone(!!goal.done), [goal.done]);
 
-  // Save slider changes shortly after the user stops dragging
-  function changePct(v: number, delay = 500) {
-    setPct(v);
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => run(() => api.updateGoal(goal.id, { pct: v })), delay);
+  function toggleDone() {
+    setDone(!done);
+    run(() => api.updateGoal(goal.id, { done: !done }));
   }
 
   function remove() {
@@ -303,7 +317,6 @@ function GoalRow({ goal, isFamily, ctx }: { goal: Goal; isFamily: boolean; ctx: 
     offerUndo({ label: `Deleted “${snap.text}”`, undo: () => restoreGoal(snap.category_id, snap) });
   }
 
-  const done = pct >= 100;
   const memberById = new Map(members.map((m) => [m.id, m]));
 
   if (editing) {
@@ -312,10 +325,11 @@ function GoalRow({ goal, isFamily, ctx }: { goal: Goal; isFamily: boolean; ctx: 
         <form className="vb-inline" onSubmit={(e) => {
           e.preventDefault();
           if (!text.trim()) return;
-          run(() => api.updateGoal(goal.id, { text, target_month: month || null }));
+          run(() => api.updateGoal(goal.id, { text, target_month: month || null, weight: Number(weight) || 0 }));
           setEditing(false);
         }}>
           <input autoFocus value={text} onChange={(e) => setText(e.target.value)} aria-label="Goal" />
+          <label className="vb-weight-label">Weight <input className="vb-weight-in" type="number" min={0} max={100} step={5} value={weight} onChange={(e) => setWeight(e.target.value)} aria-label="Weight %" />%</label>
           <select value={month} onChange={(e) => setMonth(e.target.value)} aria-label="Target month">
             <option value="">Any time</option>
             {MONTHS.map((m) => <option key={m} value={m}>{m}</option>)}
@@ -333,7 +347,7 @@ function GoalRow({ goal, isFamily, ctx }: { goal: Goal; isFamily: boolean; ctx: 
         <button
           className={`vb-tick ${done ? "on" : ""}`}
           disabled={!canEdit}
-          onClick={() => changePct(done ? 0 : 100, 0)}
+          onClick={toggleDone}
           aria-label={done ? "Mark not done" : "Mark done"}
           aria-pressed={done}
         >
@@ -341,18 +355,13 @@ function GoalRow({ goal, isFamily, ctx }: { goal: Goal; isFamily: boolean; ctx: 
         </button>
         <span className="vb-goal-text">{goal.text}</span>
         {goal.target_month && <span className="vb-chip">{goal.target_month}</span>}
+        {goal.weight > 0 && <span className="vb-weight" title="Weight in this category">{goal.weight}%</span>}
         {canEdit && (
           <span className="vb-icons no-print">
-            <button title="Edit" onClick={() => { setText(goal.text); setMonth(goal.target_month ?? ""); setEditing(true); }}>✎</button>
+            <button title="Edit" onClick={() => { setText(goal.text); setMonth(goal.target_month ?? ""); setWeight(String(goal.weight || "")); setEditing(true); }}>✎</button>
             <button title="Delete" onClick={remove}>✕</button>
           </span>
         )}
-      </div>
-
-      <div className="vb-progress">
-        {canEdit && <input type="range" className="no-print" min={0} max={100} step={5} value={pct} onChange={(e) => changePct(Number(e.target.value))} aria-label="Progress" />}
-        <div className="vb-bar"><div style={{ width: `${pct}%` }} /></div>
-        <span className="vb-pnum">{pct}%</span>
       </div>
 
       {isFamily && (
@@ -404,7 +413,7 @@ function Summary({ boards, members }: { boards: Board[]; members: Member[] }) {
       <div className="vb-pies">
         {boards.filter((b) => b.categories.some((c) => c.goals.length)).map((b) => {
           const goals = b.categories.flatMap((c) => c.goals);
-          const done = goals.filter((g) => g.pct >= 100).length;
+          const done = goals.filter((g) => g.done).length;
           return (
             <div key={b.id ?? "family"} className="vb-pie-card" style={{ ["--c" as string]: b.colour }}>
               <ConicPie pct={boardPct(b)} colour={b.colour} size={110} />

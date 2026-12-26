@@ -22,7 +22,8 @@ const raw = JSON.parse(readFileSync(file, "utf8"));
 const boards = raw.boards ?? raw; // supports { boards: {...} } or { satya: {...}, ... }
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const q = (v) => (v === null || v === undefined ? "NULL" : `'${String(v).replace(/'/g, "''")}'`);
-const pctOf = (g) => (typeof g.pct === "number" ? g.pct : g.done ? 100 : 0);
+// The old board's % is the goal's weight; completion is a separate "done" flag
+const weightOf = (g) => Number(g.weight ?? g.pct ?? 0) || 0;
 
 const out = ["-- Imported from vision board data.json"];
 let cats = 0, goals = 0;
@@ -37,9 +38,10 @@ for (const [boardId, board] of Object.entries(boards)) {
     cats++;
     (cat.goals ?? []).forEach((g, gi) => {
       const month = g.when && MONTHS.includes(String(g.when).slice(0, 3)) ? String(g.when).slice(0, 3) : null;
-      const pct = Math.max(0, Math.min(100, Math.round(pctOf(g))));
+      const weight = Math.max(0, Math.min(100, Math.round(weightOf(g))));
+      const done = g.done ? 1 : 0;
       out.push(
-        `INSERT INTO goals (category_id, text, target_month, pct, sort_order) VALUES ((SELECT MAX(id) FROM goal_categories), ${q(g.text ?? g.title ?? "")}, ${q(month)}, ${pct}, ${gi});`
+        `INSERT INTO goals (category_id, text, target_month, weight, done, sort_order) VALUES ((SELECT MAX(id) FROM goal_categories), ${q(g.text ?? g.title ?? "")}, ${q(month)}, ${weight}, ${done}, ${gi});`
       );
       goals++;
       for (const [who, share] of Object.entries(g.contrib ?? {})) {

@@ -1,12 +1,13 @@
 export type Member = { id: number; name: string; avatar: string; colour: string; role: "parent" | "kid"; email?: string | null };
-export type Task = { id: number; title: string; icon: string; stars: number; time_of_day: string; days: string; done?: number; member_id?: number; member_name?: string };
+export type Task = { id: number; title: string; icon: string; stars: number; time_of_day: string; days: string; done?: number; member_id?: number; member_name?: string; end_date?: string | null };
 export type Reward = { id: number; title: string; icon: string; cost: number };
-export type CalEvent = { id: number; title: string; notes: string | null; start_at: string; end_at: string | null; all_day: number; remind_minutes: number | null; reminder_sent_at: string | null; remind_to: string | null };
+export type CalEvent = { id: number; title: string; notes: string | null; start_at: string; end_at: string | null; all_day: number; remind_minutes: number | null; reminder_sent_at: string | null; remind_to: string | null; series_id: string | null; repeat: string | null };
 export type Contrib = { member_id: number; pct: number };
-export type Goal = { id: number; category_id: number; text: string; target_month: string | null; pct: number; contrib: Contrib[] };
+export type Goal = { id: number; category_id: number; text: string; target_month: string | null; weight: number; done: number; contrib: Contrib[] };
 export type GoalCategory = { id: number; member_id: number | null; name: string; sort_order: number; goals: Goal[] };
 export type GoalBoard = { year: number; categories: GoalCategory[] };
-export type EventInput = { title: string; notes?: string; start_at: string; all_day?: boolean; remind_minutes?: number | null; remind_to?: number[] };
+export type Repeat = { freq: "daily" | "weekly" | "fortnightly" | "monthly"; days?: number[]; until: string };
+export type EventInput = { title: string; notes?: string; start_at: string; all_day?: boolean; remind_minutes?: number | null; remind_to?: number[]; occurrences?: string[]; repeat?: Repeat };
 export type RewardsProgress = { month: string; kids: { id: number; name: string; avatar: string; colour: string; stars: number; given: number[] }[] };
 export type HistoryDay = {
   date: string;
@@ -73,9 +74,9 @@ export const api = {
   addReward: (r: Partial<Reward>) => req("POST", "/rewards", r),
   deleteReward: (id: number) => req("DELETE", `/rewards/${id}`),
   addEvent: (e: EventInput) =>
-    req("POST", "/events", e),
-  updateEvent: (id: number, e: EventInput) => req("PATCH", `/events/${id}`, e),
-  deleteEvent: (id: number) => req("DELETE", `/events/${id}`),
+    req<{ id: number; count: number }>("POST", "/events", e),
+  updateEvent: (id: number, e: EventInput, scope: "one" | "series" = "one") => req<{ count: number }>("PATCH", `/events/${id}?scope=${scope}`, e),
+  deleteEvent: (id: number, scope: "one" | "series" = "one") => req("DELETE", `/events/${id}?scope=${scope}`),
 
   // yearly goals
   goalYears: () => req<number[]>("GET", "/goal-years"),
@@ -85,8 +86,8 @@ export const api = {
   addCategory: (year: number, member_id: number | null, name: string) => req<{ id: number }>("POST", "/goal-categories", { year, member_id, name }),
   renameCategory: (id: number, name: string) => req("PATCH", `/goal-categories/${id}`, { name }),
   deleteCategory: (id: number) => req("DELETE", `/goal-categories/${id}`),
-  addGoal: (category_id: number, text: string, target_month: string | null) => req<{ id: number }>("POST", "/goals", { category_id, text, target_month }),
-  updateGoal: (id: number, patch: { text?: string; target_month?: string | null; pct?: number }) => req("PATCH", `/goals/${id}`, patch),
+  addGoal: (category_id: number, text: string, target_month: string | null, weight = 0) => req<{ id: number }>("POST", "/goals", { category_id, text, target_month, weight }),
+  updateGoal: (id: number, patch: { text?: string; target_month?: string | null; weight?: number; done?: boolean }) => req("PATCH", `/goals/${id}`, patch),
   deleteGoal: (id: number) => req("DELETE", `/goals/${id}`),
   setContrib: (id: number, list: Contrib[]) => req("PUT", `/goals/${id}/contrib`, list),
 };

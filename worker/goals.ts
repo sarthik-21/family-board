@@ -12,7 +12,7 @@ const DEFAULT_CATEGORIES = {
 };
 
 type CategoryRow = { id: number; member_id: number | null; name: string; sort_order: number };
-type GoalRow = { id: number; category_id: number; text: string; target_month: string | null; pct: number; sort_order: number };
+type GoalRow = { id: number; category_id: number; text: string; target_month: string | null; weight: number; done: number; sort_order: number };
 type ContribRow = { goal_id: number; member_id: number; pct: number };
 
 async function createDefaultCategories(db: D1Database, year: number): Promise<number> {
@@ -46,7 +46,7 @@ export function goalRoutes(parentOnly: MiddlewareHandler<{ Bindings: Env }>) {
     const [cats, goals, contribs] = await db.batch([
       db.prepare("SELECT id, member_id, name, sort_order FROM goal_categories WHERE year = ? ORDER BY sort_order, id").bind(year),
       db.prepare(
-        `SELECT g.id, g.category_id, g.text, g.target_month, g.pct, g.sort_order
+        `SELECT g.id, g.category_id, g.text, g.target_month, g.weight, g.done, g.sort_order
            FROM goals g JOIN goal_categories gc ON gc.id = g.category_id
           WHERE gc.year = ? ORDER BY g.sort_order, g.id`
       ).bind(year),
@@ -81,7 +81,7 @@ export function goalRoutes(parentOnly: MiddlewareHandler<{ Bindings: Env }>) {
     return c.json({ ok: true, categories: n }, 201);
   });
 
-  // Copy unfinished goals (pct < 100) from one year into another
+  // Copy unfinished (not done) goals from one year into another
   r.post("/goals/:year/carry-over", parentOnly, async (c) => {
     const year = Number(c.req.param("year"));
     const from = year - 1;
@@ -90,7 +90,7 @@ export function goalRoutes(parentOnly: MiddlewareHandler<{ Bindings: Env }>) {
     const { results: oldCats } = await db.prepare("SELECT id, member_id, name, sort_order FROM goal_categories WHERE year = ?").bind(from).all<CategoryRow>();
     let copied = 0;
     for (const oc of oldCats) {
-      const { results: unfinished } = await db.prepare("SELECT id, text, target_month, pct FROM goals WHERE category_id = ? AND pct < 100").bind(oc.id).all<GoalRow>();
+      const { results: unfinished } = await db.prepare("SELECT id, text, target_month, weight FROM goals WHERE category_id = ? AND done = 0").bind(oc.id).all<GoalRow>();
       if (!unfinished.length) continue;
       let cat = await db
         .prepare("SELECT id FROM goal_categories WHERE year = ? AND name = ? AND member_id IS ?")
@@ -104,8 +104,8 @@ export function goalRoutes(parentOnly: MiddlewareHandler<{ Bindings: Env }>) {
       }
       for (const g of unfinished) {
         const ng = await db
-          .prepare("INSERT INTO goals (category_id, text, target_month, pct) VALUES (?, ?, ?, ?) RETURNING id")
-          .bind(cat!.id, g.text, g.target_month, g.pct)
+          .prepare("INSERT INTO goals (category_id, text, target_month, weight) VALUES (?, ?, ?, ?) RETURNING id")
+          .bind(cat!.id, g.text, g.target_month, g.weight)
           .first<{ id: number }>();
         await db
           .prepare("INSERT INTO goal_contributions (goal_id, member_id, pct) SELECT ?, member_id, pct FROM goal_contributions WHERE goal_id = ?")
@@ -145,22 +145,22 @@ export function goalRoutes(parentOnly: MiddlewareHandler<{ Bindings: Env }>) {
 
   // ----- goals -----
   r.post("/goals", parentOnly, async (c) => {
-    const b = await c.req.json<{ category_id: number; text: string; target_month?: string | null }>();
+    const b = await c.req.json<{ category_id: number; text: string; target_month?: string | null; weight?: number }>();
     if (!b.category_id || !b.text?.trim()) return c.json({ error: "category_id and text required" }, 400);
     const month = b.target_month && MONTHS.includes(b.target_month) ? b.target_month : null;
     const row = await c.env.DB.prepare(
-      `INSERT INTO goals (category_id, text, target_month, sort_order)
-       VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM goals WHERE category_id = ?1))
+      `INSERT INTO goals (category_id, text, target_month, weight, sort_order)
+       VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM goals WHERE category_id = ?1))
        RETURNING id`
     )
-      .bind(b.category_id, b.text.trim(), month)
+      .bind(b.category_id, b.text.trim(), month, Math.max(0, Math.min(100, Math.round(Number(b.weight) || 0))))
       .first();
     return c.json(row, 201);
   });
 
   r.patch("/goals/:id", parentOnly, async (c) => {
     const id = Number(c.req.param("id"));
-    const b = await c.req.json<{ text?: string; target_month?: string | null; pct?: number }>();
+    const b = await c.req.json<{ text?: string; target_month?: string | null; weight?: number; done?: boolean }>();
     const sets: string[] = [];
     const vals: unknown[] = [];
     if (b.text !== undefined) {
@@ -172,9 +172,13 @@ export function goalRoutes(parentOnly: MiddlewareHandler<{ Bindings: Env }>) {
       sets.push("target_month = ?");
       vals.push(b.target_month && MONTHS.includes(b.target_month) ? b.target_month : null);
     }
-    if (b.pct !== undefined) {
-      sets.push("pct = ?");
-      vals.push(Math.max(0, Math.min(100, Math.round(Number(b.pct) || 0))));
+    if (b.weight !== undefined) {
+      sets.push("weight = ?");
+      vals.push(Math.max(0, Math.min(100, Math.round(Number(b.weight) || 0))));
+    }
+    if (b.done !== undefined) {
+      sets.push("done = ?");
+      vals.push(b.done ? 1 : 0);
     }
     if (!sets.length) return c.json({ ok: true });
     sets.push("updated_at = datetime('now')");

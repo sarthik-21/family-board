@@ -23,6 +23,7 @@ export type Env = {
 const app = new Hono<{ Bindings: Env }>().basePath("/api");
 
 // ---------- helpers ----------
+const isDate = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
 const parentOnly = createMiddleware<{ Bindings: Env }>(async (c, next) => {
   const pin = c.req.header("x-parent-pin");
   if (!c.env.PARENT_PIN || pin !== c.env.PARENT_PIN) {
@@ -119,7 +120,7 @@ app.get("/events", async (c) => {
   const from = c.req.query("from") ?? new Date().toISOString();
   const to = c.req.query("to") ?? new Date(Date.now() + 14 * 864e5).toISOString();
   const { results } = await c.env.DB.prepare(
-    `SELECT e.id, e.title, e.notes, e.start_at, e.end_at, e.all_day, e.remind_minutes, e.reminder_sent_at,
+    `SELECT e.id, e.title, e.notes, e.start_at, e.end_at, e.all_day, e.remind_minutes, e.reminder_sent_at, e.series_id, e.repeat,
             (SELECT GROUP_CONCAT(member_id) FROM event_reminder_recipients r WHERE r.event_id = e.id) AS remind_to
        FROM events e WHERE e.start_at >= ? AND e.start_at < ? ORDER BY e.start_at`
   )
@@ -180,13 +181,13 @@ app.get("/admin/tasks", parentOnly, async (c) => {
 
 app.post("/tasks", parentOnly, async (c) => {
   const b = await c.req.json<{
-    member_id: number; title: string; icon?: string; stars?: number; days?: string; time_of_day?: string;
+    member_id: number; title: string; icon?: string; stars?: number; days?: string; time_of_day?: string; end_date?: string | null;
   }>();
   if (!b.member_id || !b.title) return c.json({ error: "member_id and title required" }, 400);
   const r = await c.env.DB.prepare(
-    `INSERT INTO tasks (member_id, title, icon, stars, days, time_of_day) VALUES (?, ?, ?, ?, ?, ?) RETURNING id`
+    `INSERT INTO tasks (member_id, title, icon, stars, days, time_of_day, end_date) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`
   )
-    .bind(b.member_id, b.title, b.icon || "⭐", b.stars ?? 1, b.days || "0,1,2,3,4,5,6", b.time_of_day || "anytime")
+    .bind(b.member_id, b.title, b.icon || "⭐", b.stars ?? 1, b.days || "0,1,2,3,4,5,6", b.time_of_day || "anytime", isDate(b.end_date) ? b.end_date : null)
     .first();
   notifyToday(c, b.member_id);
   notifyChange(c, "TASKS", b.member_id);
@@ -195,7 +196,7 @@ app.post("/tasks", parentOnly, async (c) => {
 
 app.patch("/tasks/:id", parentOnly, async (c) => {
   const id = Number(c.req.param("id"));
-  const b = await c.req.json<{ member_id?: number; title?: string; icon?: string; stars?: number; days?: string; time_of_day?: string }>();
+  const b = await c.req.json<{ member_id?: number; title?: string; icon?: string; stars?: number; days?: string; time_of_day?: string; end_date?: string | null }>();
   const old = await c.env.DB.prepare("SELECT member_id FROM tasks WHERE id = ? AND active = 1").bind(id).first<{ member_id: number }>();
   if (!old) return c.json({ error: "Task not found" }, 404);
   if (b.title !== undefined && !b.title.trim()) return c.json({ error: "title required" }, 400);
@@ -207,6 +208,7 @@ app.patch("/tasks/:id", parentOnly, async (c) => {
     const v = b[k];
     if (v !== undefined) { sets.push(`${k} = ?`); vals.push(typeof v === "string" ? v.trim() : v); }
   }
+  if (b.end_date !== undefined) { sets.push("end_date = ?"); vals.push(isDate(b.end_date) ? b.end_date : (null as unknown as string)); }
   if (sets.length) await c.env.DB.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`).bind(...vals, id).run();
   for (const m of new Set([old.member_id, b.member_id ?? old.member_id])) { notifyToday(c, m); notifyChange(c, "TASKS", m); }
   return c.json({ ok: true });
@@ -281,58 +283,99 @@ app.delete("/redeem", parentOnly, async (c) => {
   return c.json({ ok: true });
 });
 
-app.post("/events", parentOnly, async (c) => {
-  const b = await c.req.json<{
-    title: string; notes?: string; start_at: string; end_at?: string; all_day?: boolean; remind_minutes?: number | null;
-    remind_to?: number[];
-  }>();
-  if (!b.title || !b.start_at || isNaN(Date.parse(b.start_at))) return c.json({ error: "title and start_at required" }, 400);
-  const r = await c.env.DB.prepare(
-    `INSERT INTO events (title, notes, start_at, end_at, all_day, remind_minutes)
-     VALUES (?, ?, ?, ?, ?, ?) RETURNING id`
-  )
-    .bind(
-      b.title,
-      b.notes || null,
-      new Date(b.start_at).toISOString(),
-      b.end_at ? new Date(b.end_at).toISOString() : null,
-      b.all_day ? 1 : 0,
-      b.remind_minutes ?? null
-    )
-    .first<{ id: number }>();
-  const to = b.remind_minutes != null && Array.isArray(b.remind_to) ? b.remind_to.filter(Number.isInteger) : [];
-  if (r && to.length) {
-    const ins = c.env.DB.prepare("INSERT OR IGNORE INTO event_reminder_recipients (event_id, member_id) VALUES (?, ?)");
-    await c.env.DB.batch(to.map((m) => ins.bind(r.id, m)));
+type EventBody = {
+  title: string; notes?: string; start_at: string; all_day?: boolean; remind_minutes?: number | null; remind_to?: number[];
+  // Recurring: the client expands the rule into local-time occurrences (keeps DST right) and sends them all
+  occurrences?: string[]; repeat?: unknown;
+};
+const MAX_OCCURRENCES = 400;
+
+function cleanEvent(b: EventBody) {
+  if (!b.title?.trim() || !b.start_at || isNaN(Date.parse(b.start_at))) return null;
+  const starts = (b.occurrences?.length ? b.occurrences : [b.start_at]).filter((x) => !isNaN(Date.parse(x)));
+  if (!starts.length || starts.length > MAX_OCCURRENCES) return null;
+  return {
+    title: b.title.trim(),
+    notes: b.notes?.trim() || null,
+    all_day: b.all_day ? 1 : 0,
+    remind: b.remind_minutes ?? null,
+    to: b.remind_minutes != null && Array.isArray(b.remind_to) ? b.remind_to.filter(Number.isInteger) : [],
+    starts: [...new Set(starts.map((x) => new Date(x).toISOString()))].sort(),
+    repeat: starts.length > 1 && b.repeat ? JSON.stringify(b.repeat) : null,
+  };
+}
+
+// Insert one event or a whole recurring series (one row per occurrence, shared series_id)
+async function insertEvents(db: D1Database, e: NonNullable<ReturnType<typeof cleanEvent>>, seriesId: string | null) {
+  const ins = db.prepare(
+    `INSERT INTO events (title, notes, start_at, all_day, remind_minutes, series_id, repeat)
+     VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`
+  );
+  const rows = await db.batch<{ id: number }>(e.starts.map((st) => ins.bind(e.title, e.notes, st, e.all_day, e.remind, seriesId, e.repeat)));
+  const ids = rows.map((r) => r.results[0].id);
+  if (e.to.length) {
+    const rec = db.prepare("INSERT OR IGNORE INTO event_reminder_recipients (event_id, member_id) VALUES (?, ?)");
+    await db.batch(ids.flatMap((id) => e.to.map((m) => rec.bind(id, m))));
   }
+  return ids;
+}
+
+app.post("/events", parentOnly, async (c) => {
+  const e = cleanEvent(await c.req.json<EventBody>());
+  if (!e) return c.json({ error: `title and a valid date required (max ${MAX_OCCURRENCES} repeats)` }, 400);
+  const ids = await insertEvents(c.env.DB, e, e.starts.length > 1 ? crypto.randomUUID() : null);
   notifyChange(c, "EVENTS");
-  return c.json(r, 201);
+  return c.json({ id: ids[0], count: ids.length }, 201);
 });
 
+// scope=one (default): just this event. scope=series: this and all later events in its series are replaced.
 app.patch("/events/:id", parentOnly, async (c) => {
   const id = Number(c.req.param("id"));
-  const b = await c.req.json<{
-    title: string; notes?: string; start_at: string; all_day?: boolean; remind_minutes?: number | null; remind_to?: number[];
-  }>();
-  if (!b.title || !b.start_at || isNaN(Date.parse(b.start_at))) return c.json({ error: "title and start_at required" }, 400);
+  const scope = c.req.query("scope") === "series" ? "series" : "one";
+  const e = cleanEvent(await c.req.json<EventBody>());
+  if (!e) return c.json({ error: `title and a valid date required (max ${MAX_OCCURRENCES} repeats)` }, 400);
   const db = c.env.DB;
-  const to = b.remind_minutes != null && Array.isArray(b.remind_to) ? b.remind_to.filter(Number.isInteger) : [];
-  const ins = db.prepare("INSERT OR IGNORE INTO event_reminder_recipients (event_id, member_id) VALUES (?, ?)");
-  // Any edit re-arms the reminder so a moved event still gets its email
+  const cur = await db.prepare("SELECT series_id, start_at FROM events WHERE id = ?").bind(id).first<{ series_id: string | null; start_at: string }>();
+  if (!cur) return c.json({ error: "Event not found" }, 404);
+
+  if (scope === "series" || e.starts.length > 1) {
+    // Replace this occurrence (and, for a series, every later one) with the new rule's occurrences
+    if (scope === "series" && cur.series_id) {
+      await db.prepare("DELETE FROM events WHERE series_id = ? AND start_at >= ?").bind(cur.series_id, cur.start_at).run();
+    } else {
+      await db.prepare("DELETE FROM events WHERE id = ?").bind(id).run();
+    }
+    const keepSeries = scope === "series" && cur.series_id ? cur.series_id : null;
+    const ids = await insertEvents(db, e, e.starts.length > 1 ? (keepSeries ?? crypto.randomUUID()) : keepSeries);
+    notifyChange(c, "EVENTS");
+    return c.json({ ok: true, id: ids[0], count: ids.length });
+  }
+
+  // Single occurrence edit; it stays in its series but keeps its own changes. Any edit re-arms the reminder.
+  const rec = db.prepare("INSERT OR IGNORE INTO event_reminder_recipients (event_id, member_id) VALUES (?, ?)");
   await db.batch([
     db.prepare(
       `UPDATE events SET title = ?, notes = ?, start_at = ?, all_day = ?, remind_minutes = ?,
               reminder_sent_at = NULL, reminder_attempts = 0 WHERE id = ?`
-    ).bind(b.title, b.notes || null, new Date(b.start_at).toISOString(), b.all_day ? 1 : 0, b.remind_minutes ?? null, id),
+    ).bind(e.title, e.notes, e.starts[0], e.all_day, e.remind, id),
     db.prepare("DELETE FROM event_reminder_recipients WHERE event_id = ?").bind(id),
-    ...to.map((m) => ins.bind(id, m)),
+    ...e.to.map((m) => rec.bind(id, m)),
   ]);
   notifyChange(c, "EVENTS");
-  return c.json({ ok: true });
+  return c.json({ ok: true, id, count: 1 });
 });
 
+// scope=series deletes this and every later occurrence
 app.delete("/events/:id", parentOnly, async (c) => {
-  await c.env.DB.prepare("DELETE FROM events WHERE id = ?").bind(Number(c.req.param("id"))).run();
+  const id = Number(c.req.param("id"));
+  const db = c.env.DB;
+  if (c.req.query("scope") === "series") {
+    const cur = await db.prepare("SELECT series_id, start_at FROM events WHERE id = ?").bind(id).first<{ series_id: string | null; start_at: string }>();
+    if (cur?.series_id) await db.prepare("DELETE FROM events WHERE series_id = ? AND start_at >= ?").bind(cur.series_id, cur.start_at).run();
+    else await db.prepare("DELETE FROM events WHERE id = ?").bind(id).run();
+  } else {
+    await db.prepare("DELETE FROM events WHERE id = ?").bind(id).run();
+  }
   notifyChange(c, "EVENTS");
   return c.json({ ok: true });
 });

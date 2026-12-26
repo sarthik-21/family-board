@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, getPin, setPin, type CalEvent, type Member, type Reward, type RewardsProgress, type Task } from "./api";
+import { api, getPin, setPin, type CalEvent, type Member, type Repeat, type Reward, type RewardsProgress, type Task } from "./api";
 import { BOARD_SUB, useSubscription } from "./live";
 import IconPicker from "./IconPicker";
 
@@ -63,18 +63,58 @@ function useAsync<T>(fn: () => Promise<T>, initial: T) {
 
 // ---------- Events ----------
 const pad = (n: number) => String(n).padStart(2, "0");
+const ymdLocal = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 // UTC ISO -> value for a date / datetime-local input (device time)
 function toInput(iso: string, allDay: boolean) {
   const d = new Date(iso);
-  const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  return allDay ? date : `${date}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return allDay ? ymdLocal(d) : `${ymdLocal(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+const inputToDate = (v: string, allDay: boolean) => new Date(allDay ? `${v.slice(0, 10)}T00:00` : v);
+
+const MAX_REPEATS = 400;
+/** Expand a repeat rule into device-local start times (so DST keeps the same clock time) */
+function expandRepeat(start: Date, r: Repeat): Date[] {
+  const until = new Date(`${r.until}T23:59:59`);
+  const out: Date[] = [];
+  const h = start.getHours(), m = start.getMinutes();
+  if (r.freq === "monthly") {
+    for (let i = 0; out.length < MAX_REPEATS + 1; i++) {
+      const d = new Date(start.getFullYear(), start.getMonth() + i, start.getDate(), h, m);
+      if (d > until) break;
+      if (d.getDate() === start.getDate()) out.push(d); // skip months without this day (e.g. 31st)
+    }
+    return out;
+  }
+  const days = r.freq === "daily" ? [0, 1, 2, 3, 4, 5, 6] : r.days?.length ? r.days : [start.getDay()];
+  const weekOf = (d: Date) => Math.floor((new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() - new Date(start.getFullYear(), start.getMonth(), start.getDate() - start.getDay()).getTime()) / (7 * 864e5));
+  for (let i = 0; out.length < MAX_REPEATS + 1; i++) {
+    const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i, h, m);
+    if (d > until) break;
+    if (!days.includes(d.getDay())) continue;
+    if (r.freq === "fortnightly" && weekOf(d) % 2 !== 0) continue;
+    out.push(d);
+  }
+  return out;
 }
 
-/** Add form (no event) or inline edit form (event given). Reminder options only show once ticked. */
+function repeatLabel(json: string | null) {
+  if (!json) return "";
+  try {
+    const r = JSON.parse(json) as Repeat;
+    const until = new Date(`${r.until}T12:00`).toLocaleDateString("en-AU", { day: "numeric", month: "short", year: "numeric" });
+    const days = (r.days ?? []).map((d) => DOW[d]).join(", ");
+    const what = r.freq === "daily" ? "Every day" : r.freq === "monthly" ? "Every month" : `${r.freq === "fortnightly" ? "Every 2 weeks" : "Every week"}${days ? ` on ${days}` : ""}`;
+    return `${what} until ${until}`;
+  } catch { return "Repeats"; }
+}
+
+/** Add form (no event) or inline edit form (event given). Reminder and repeat options only show once turned on. */
 function EventForm({ event, members, onSaved, onCancel }: {
-  event?: CalEvent; members: Member[]; onSaved: () => void; onCancel?: () => void;
+  event?: CalEvent; members: Member[]; onSaved: (msg?: string) => void; onCancel?: () => void;
 }) {
   const withEmail = members.filter((m) => m.email);
+  const oldRepeat: Repeat | null = (() => { try { return event?.repeat ? JSON.parse(event.repeat) : null; } catch { return null; } })();
+  const inSeries = !!event?.series_id;
   const [title, setTitle] = useState(event?.title ?? "");
   const [allDay, setAllDay] = useState(!!event?.all_day);
   const [start, setStart] = useState(event ? toInput(event.start_at, !!event.all_day) : "");
@@ -82,39 +122,88 @@ function EventForm({ event, members, onSaved, onCancel }: {
   const [sendReminder, setSendReminder] = useState(event ? event.remind_minutes != null : false);
   const [remind, setRemind] = useState(String(event?.remind_minutes ?? 60));
   const [remindTo, setRemindTo] = useState<number[] | null>(event?.remind_to ? event.remind_to.split(",").map(Number) : null);
+  const [scope, setScope] = useState<"one" | "series">(inSeries ? "series" : "one");
+  const [freq, setFreq] = useState<Repeat["freq"] | "none">(oldRepeat?.freq ?? "none");
+  const [repDays, setRepDays] = useState<number[]>(oldRepeat?.days ?? []);
+  const [until, setUntil] = useState(oldRepeat?.until ?? "");
   const [error, setError] = useState<string | null>(null);
   const chosen = remindTo ?? withEmail.map((m) => m.id); // default: everyone with an email
   const toggleWho = (id: number) => setRemindTo(chosen.includes(id) ? chosen.filter((x) => x !== id) : [...chosen, id]);
+  const repeating = freq !== "none" && !(inSeries && scope === "one");
+  const startDate = start ? inputToDate(start, allDay) : null;
+  const defaultUntil = startDate ? `${startDate.getFullYear()}-12-31` : "";
+  const rule: Repeat | null = repeating ? { freq: freq as Repeat["freq"], days: freq === "weekly" || freq === "fortnightly" ? (repDays.length ? repDays : startDate ? [startDate.getDay()] : []) : undefined, until: until || defaultUntil } : null;
+  const occurrences = rule && startDate && !isNaN(startDate.getTime()) ? expandRepeat(startDate, rule) : [];
 
   async function save(e: FormEvent) {
     e.preventDefault();
-    if (!title || !start) { setError("Add a name and a date."); return; }
+    if (!title || !startDate || isNaN(startDate.getTime())) { setError("Add a name and a date."); return; }
     if (sendReminder && !chosen.length) { setError("Pick at least one person to email, or turn the reminder off."); return; }
+    if (rule && !occurrences.length) { setError("No dates match that repeat — check the days and the end date."); return; }
+    if (occurrences.length > MAX_REPEATS) { setError(`That's more than ${MAX_REPEATS} events — pick an earlier end date.`); return; }
     try {
-      // datetime-local / date inputs are device-local time; convert to UTC ISO
       const body = {
-        title, notes: notes || undefined, start_at: new Date(allDay ? `${start}T00:00` : start).toISOString(), all_day: allDay,
+        title, notes: notes || undefined, start_at: startDate.toISOString(), all_day: allDay,
         remind_minutes: sendReminder ? Number(remind) : null,
         remind_to: sendReminder ? chosen : undefined,
+        ...(rule ? { occurrences: occurrences.map((d) => d.toISOString()), repeat: rule } : {}),
       };
-      if (event) await api.updateEvent(event.id, body); else await api.addEvent(body);
-      if (!event) { setTitle(""); setStart(""); setNotes(""); setSendReminder(false); setRemindTo(null); }
+      const r = event ? await api.updateEvent(event.id, body, inSeries ? scope : "one") : await api.addEvent(body);
+      if (!event) { setTitle(""); setStart(""); setNotes(""); setSendReminder(false); setRemindTo(null); setFreq("none"); setRepDays([]); setUntil(""); }
       setError(null);
-      onSaved();
+      onSaved(r.count > 1 ? `Saved ${r.count} events 🔁` : undefined);
     } catch (err) { setError((err as Error).message); }
   }
 
+  const toggleRepDay = (d: number) => {
+    const base = repDays.length ? repDays : startDate ? [startDate.getDay()] : [];
+    setRepDays(base.includes(d) ? base.filter((x) => x !== d) : [...base, d]);
+  };
+  const shownDays = repDays.length ? repDays : startDate ? [startDate.getDay()] : [];
+
   return (
     <form className={`row-form event-form ${event ? "inline-edit" : ""}`} onSubmit={save}>
-      <input autoFocus={!!event} placeholder="Event (e.g. Swimming)" value={title} onChange={(e) => setTitle(e.target.value)} />
+      {inSeries && (
+        <div className="scope-pick">
+          🔁 This is a repeating event. Change:
+          <label className="inline"><input type="radio" checked={scope === "one"} onChange={() => setScope("one")} /> Only this one</label>
+          <label className="inline"><input type="radio" checked={scope === "series"} onChange={() => setScope("series")} /> This and all following</label>
+        </div>
+      )}
+      <input autoFocus={!!event} placeholder="Event or booking (e.g. Swimming)" value={title} onChange={(e) => setTitle(e.target.value)} />
       <label className="inline"><input type="checkbox" checked={allDay} onChange={(e) => { setAllDay(e.target.checked); setStart(start ? (e.target.checked ? start.slice(0, 10) : `${start.slice(0, 10)}T09:00`) : ""); }} /> All day</label>
       <input type={allDay ? "date" : "datetime-local"} value={start} onChange={(e) => setStart(e.target.value)} aria-label="When" />
       <input placeholder="Notes (optional)" value={notes} onChange={(e) => setNotes(e.target.value)} />
+      {!(inSeries && scope === "one") && (
+        <select className={`repeat-select ${freq !== "none" ? "on" : ""}`} value={freq} onChange={(e) => setFreq(e.target.value as Repeat["freq"] | "none")} aria-label="Repeat">
+          <option value="none">Doesn't repeat</option>
+          <option value="daily">🔁 Every day</option>
+          <option value="weekly">🔁 Every week</option>
+          <option value="fortnightly">🔁 Every 2 weeks</option>
+          <option value="monthly">🔁 Every month</option>
+        </select>
+      )}
       <button type="button" className={`remind-toggle ${sendReminder ? "on" : ""}`} aria-pressed={sendReminder} onClick={() => setSendReminder(!sendReminder)}>
         {sendReminder ? "🔔 Reminder on" : "🔕 Add reminder"}
       </button>
       <button type="submit">{event ? "Save" : "Add"}</button>
       {onCancel && <button type="button" className="ghost" onClick={onCancel}>Cancel</button>}
+      {repeating && (
+        <div className="remind-box repeat-box">
+          {(freq === "weekly" || freq === "fortnightly") && (
+            <div className="days" aria-label="Repeat on">
+              {DOW.map((d, i) => (
+                <button type="button" key={d} className={shownDays.includes(i) ? "on" : ""} onClick={() => toggleRepDay(i)} aria-pressed={shownDays.includes(i)}>{d[0]}</button>
+              ))}
+            </div>
+          )}
+          <label className="inline small">until <input type="date" value={until || defaultUntil} min={start.slice(0, 10)} onChange={(e) => setUntil(e.target.value)} /></label>
+          <span className={occurrences.length > MAX_REPEATS ? "error-text small" : "muted small"}>
+            {startDate ? `${occurrences.length} event${occurrences.length === 1 ? "" : "s"}` : "Pick a start date"}
+            {occurrences.length > 1 && ` · last on ${occurrences[occurrences.length - 1].toLocaleDateString("en-AU", { weekday: "short", day: "numeric", month: "short" })}`}
+          </span>
+        </div>
+      )}
       {sendReminder && (
         <div className="remind-box">
           {withEmail.length === 0 ? (
@@ -152,29 +241,43 @@ function EventsAdmin() {
   const { data: events, error, reload } = useAsync<CalEvent[]>(() => api.events(...range()), []);
   const { data: members } = useAsync<Member[]>(api.adminMembers, []);
   const [editId, setEditId] = useState<number | null>(null);
+  const [deleting, setDeleting] = useState<number | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const nameOf = new Map(members.map((m) => [String(m.id), m.name]));
+  const saved = (msg?: string) => { setNote(msg ?? null); reload(); };
+  const remove = (ev: CalEvent, scope: "one" | "series") => api.deleteEvent(ev.id, scope).then(() => { setDeleting(null); reload(); });
 
   return (
     <section className="card">
       <h2>📅 Family calendar</h2>
-      <EventForm members={members} onSaved={reload} />
+      <EventForm members={members} onSaved={saved} />
+      {note && <div className="banner" onClick={() => setNote(null)}>{note}</div>}
       {error && <div className="error-text">{error}</div>}
+      <p className="muted small">Next 60 days</p>
       <ul className="list">
         {events.map((ev) => (
           <li key={ev.id} className={editId === ev.id ? "is-editing" : ""}>
             {editId === ev.id ? (
-              <EventForm event={ev} members={members} onSaved={() => { setEditId(null); reload(); }} onCancel={() => setEditId(null)} />
+              <EventForm event={ev} members={members} onSaved={(m) => { setEditId(null); saved(m); }} onCancel={() => setEditId(null)} />
+            ) : deleting === ev.id ? (
+              <>
+                <span>Delete <b>{ev.title}</b>?</span>
+                <button className="ghost" onClick={() => remove(ev, "one")}>This one</button>
+                <button className="ghost danger" onClick={() => remove(ev, "series")}>This &amp; all following</button>
+                <button className="ghost" onClick={() => setDeleting(null)}>Cancel</button>
+              </>
             ) : (
               <>
                 <span>
                   <b>{ev.title}</b> · {new Date(ev.start_at).toLocaleString("en-AU", ev.all_day
                     ? { weekday: "short", day: "numeric", month: "short" }
                     : { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}
+                  {ev.series_id && <span className="muted small" title={repeatLabel(ev.repeat)}> · 🔁 {repeatLabel(ev.repeat)}</span>}
                   {ev.remind_minutes != null && (ev.reminder_sent_at ? " · ✅ reminder sent" : " · 🔔")}
                   {ev.remind_minutes != null && <span className="muted small"> → {ev.remind_to ? ev.remind_to.split(",").map((id) => nameOf.get(id) ?? "?").join(", ") : "all parents"}</span>}
                 </span>
-                <button className="ghost" title="Edit" onClick={() => setEditId(ev.id)}>✎</button>
-                <button className="ghost" title="Delete" onClick={() => confirm(`Delete "${ev.title}"?`) && api.deleteEvent(ev.id).then(reload)}>✕</button>
+                <button className="ghost" title="Edit" onClick={() => { setDeleting(null); setEditId(ev.id); }}>✎</button>
+                <button className="ghost" title="Delete" onClick={() => ev.series_id ? setDeleting(ev.id) : confirm(`Delete "${ev.title}"?`) && remove(ev, "one")}>✕</button>
               </>
             )}
           </li>
@@ -207,21 +310,23 @@ function TasksAdmin() {
   const [stars, setStars] = useState(1);
   const [tod, setTod] = useState("morning");
   const [days, setDays] = useState<number[]>(ALL_DAYS);
+  const [endDate, setEndDate] = useState("");
   const mid = memberId || kids[0]?.id;
 
-  function reset() { setEditId(null); setTitle(""); setIcon("⭐"); setStars(1); setTod("morning"); setDays(ALL_DAYS); }
+  function reset() { setEditId(null); setTitle(""); setIcon("⭐"); setStars(1); setTod("morning"); setDays(ALL_DAYS); setEndDate(""); }
 
   function edit(t: Task) {
     setEditId(t.id);
     setMemberId(t.member_id ?? "");
     setTitle(t.title); setIcon(t.icon); setStars(t.stars); setTod(t.time_of_day);
     setDays(t.days.split(",").map(Number));
+    setEndDate(t.end_date ?? "");
   }
 
   async function save(e: FormEvent) {
     e.preventDefault();
     if (!mid || !title || !days.length) return;
-    const body = { member_id: mid, title, icon, stars, time_of_day: tod, days: [...days].sort().join(",") };
+    const body = { member_id: mid, title, icon, stars, time_of_day: tod, days: [...days].sort().join(","), end_date: endDate || null };
     try {
       if (editId) await api.updateTask(editId, body); else await api.addTask(body);
       reset();
@@ -272,6 +377,10 @@ function TasksAdmin() {
             <button type="button" className="preset" aria-pressed={sameDays(days, ALL_DAYS)} onClick={() => setDays(ALL_DAYS)}>Every day</button>
             <button type="button" className="preset" aria-pressed={sameDays(days, WEEKDAYS)} onClick={() => setDays(WEEKDAYS)}>Weekdays</button>
             <button type="button" className="preset" aria-pressed={sameDays(days, WEEKEND)} onClick={() => { setDays(WEEKEND); setTod("afternoon"); }}>Weekend afternoon</button>
+            <label className="inline small" title="Leave empty to repeat forever">until <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} aria-label="Repeat until (optional)" />
+              {!endDate && <button type="button" className="preset" onClick={() => setEndDate(`${new Date().getFullYear()}-12-31`)}>End of year</button>}
+              {endDate && <button type="button" className="ghost small" onClick={() => setEndDate("")} aria-label="Clear end date">✕</button>}
+            </label>
             <button type="submit">{editId ? "Save changes" : "Add"}</button>
             {editId && <button type="button" className="ghost" onClick={reset}>Cancel</button>}
           </form>
@@ -286,7 +395,7 @@ function TasksAdmin() {
       <ul className="list">
         {tasks.map((t) => (
           <li key={t.id} className={editId === t.id ? "is-editing" : ""}>
-            <span>{t.icon} <b>{t.title}</b> · {t.member_name} · {t.stars}⭐ · {t.time_of_day} · {t.days.split(",").map((d) => DOW[+d][0]).join("")}</span>
+            <span>{t.icon} <b>{t.title}</b> · {t.member_name} · {t.stars}⭐ · {t.time_of_day} · {t.days.split(",").map((d) => DOW[+d][0]).join("")}{t.end_date && <span className="muted small"> · until {new Date(`${t.end_date}T12:00`).toLocaleDateString("en-AU", { day: "numeric", month: "short", year: "numeric" })}</span>}</span>
             <button className="ghost" title="Edit" onClick={() => edit(t)}>✎</button>
             <button className="ghost" title="Remove" onClick={() => confirm(`Remove "${t.title}"?`) && api.deleteTask(t.id).then(() => { if (editId === t.id) reset(); reload(); })}>✕</button>
           </li>

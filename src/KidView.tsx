@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type MouseEvent } from "react";
-import { api, type Member, type Today } from "./api";
+import { api, type CalEvent, type Member, type Today } from "./api";
 import { buzz, confetti, playDing, playFanfare, setSoundOn, soundOn } from "./celebrate";
-import { TODAY_SUB, useLiveStatus, useSubscription, type GqlToday } from "./live";
+import { BOARD_SUB, TODAY_SUB, useLiveStatus, useSubscription, type GqlToday } from "./live";
 
 const SECTIONS: { key: string; label: string }[] = [
   { key: "morning", label: "🌅 Morning" },
@@ -15,6 +15,20 @@ export default function KidView({ kids }: { kids: Member[] }) {
   const [today, setToday] = useState<Today | null>(null);
   const [burst, setBurst] = useState<number | null>(null);
   const [sound, setSound] = useState(soundOn);
+  const [events, setEvents] = useState<CalEvent[]>([]);
+
+  // Today's family calendar events show as reminders on the tasks page
+  const loadEvents = useCallback(() => {
+    const from = new Date(); from.setHours(0, 0, 0, 0);
+    const to = new Date(from); to.setDate(to.getDate() + 1);
+    api.events(from.toISOString(), to.toISOString()).then(setEvents).catch(() => {});
+  }, []);
+  useEffect(() => {
+    loadEvents();
+    const t = setInterval(loadEvents, 15 * 60_000); // also picks up the new day after midnight
+    return () => clearInterval(t);
+  }, [loadEvents]);
+  useSubscription(BOARD_SUB, { kinds: ["EVENTS"] }, loadEvents);
   const [msg, setMsg] = useState<string | null>(null);
 
   useEffect(() => {
@@ -101,6 +115,27 @@ export default function KidView({ kids }: { kids: Member[] }) {
       </div>
 
       {msg && <div className="banner" onClick={() => setMsg(null)}>{msg}</div>}
+
+      {events.length > 0 && (
+        <section className="today-events" aria-label="Today's plans">
+          <h2>📅 Today</h2>
+          <div className="today-events-row">
+            {events.map((e) => {
+              const start = new Date(e.start_at);
+              const past = !e.all_day && start.getTime() < Date.now() - 60 * 60_000;
+              const soon = !e.all_day && !past && start.getTime() - Date.now() < 60 * 60_000;
+              return (
+                <div key={e.id} className={`today-event ${past ? "past" : ""} ${soon ? "soon" : ""}`}>
+                  <span className="te-time">{e.all_day ? "All day" : start.toLocaleTimeString("en-AU", { hour: "numeric", minute: "2-digit" })}</span>
+                  <span className="te-title">{e.title}</span>
+                  {soon && <span className="te-soon">Soon!</span>}
+                  {e.notes && <span className="te-notes">{e.notes}</span>}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {tasks.length === 0 && <div className="empty">Nothing to do today 🎈</div>}
 

@@ -113,7 +113,7 @@ export default function CalendarView() {
                   {list.map((e) => (
                     <div key={e.id} className="cal-wevent">
                       <span className="cal-time">{timeOf(e)}</span>
-                      <span className="cal-title">{e.title}{e.remind_minutes != null && " 🔔"}</span>
+                      <span className="cal-title">{e.title}{e.series_id && " 🔁"}{e.remind_minutes != null && " 🔔"}</span>
                     </div>
                   ))}
                 </div>
@@ -130,6 +130,7 @@ export default function CalendarView() {
             <div key={e.id} className="cal-event">
               <span className="cal-time">{timeOf(e)}</span>
               <span className="cal-title">{e.title}</span>
+              {e.series_id && <span title="Repeats">🔁</span>}
               {e.remind_minutes != null && <span title="Email reminder">🔔</span>}
               {e.notes && <div className="cal-notes">{e.notes}</div>}
             </div>

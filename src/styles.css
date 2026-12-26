@@ -89,6 +89,18 @@ section h2 { font-size: 24px; margin: 24px 0 12px; }
 .editing-note { width: 100%; font-weight: 700; color: var(--accent); }
 li.is-editing { background: #edf2ff; border-radius: 10px; }
 
+/* ---- today's events on the tasks page ---- */
+.today-events h2 { margin-top: 8px; }
+.today-events-row { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 4px; }
+.today-event { min-width: 200px; background: var(--card); border-radius: 18px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; border-left: 6px solid var(--accent); }
+.today-event.soon { border-left-color: #f76707; background: #fff4e6; }
+.today-event.past { opacity: .5; }
+.te-time { font-weight: 800; color: var(--accent); font-size: 16px; }
+.today-event.soon .te-time { color: #d9480f; }
+.te-title { font-size: 20px; font-weight: 700; }
+.te-soon { align-self: flex-start; background: #f76707; color: #fff; font-size: 12px; font-weight: 800; padding: 2px 8px; border-radius: 99px; }
+.te-notes { color: var(--muted); font-size: 14px; }
+
 /* ---- history ---- */
 .history-bar { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 14px; }
 .history-bar .kid-picker { margin: 0; }
@@ -194,6 +206,11 @@ button.ghost:hover { background: #f1f3f9; }
 .list { list-style: none; padding: 0; margin: 14px 0 0; }
 .list li { display: flex; justify-content: space-between; align-items: center; padding: 10px 4px; border-top: 1px solid #f1f3f9; gap: 8px; }
 .list li > span:first-child { flex: 1; min-width: 0; }
+.repeat-select.on { background: #e7f5ff; border-color: #a5d8ff; font-weight: 700; }
+.repeat-box { background: #f3f9ff; }
+.repeat-box .days button { width: 32px; height: 32px; }
+.scope-pick { width: 100%; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-weight: 600; padding: 8px 12px; background: #fff9db; border-radius: 10px; }
+button.ghost.danger { color: #e03131; }
 .remind-toggle { background: #f1f3f9; color: var(--muted); padding: 10px 14px; border-radius: 12px; font-weight: 700; font-size: 15px; }
 .remind-toggle.on { background: #fff3bf; color: #8a5a00; }
 .list li.is-editing { display: block; padding: 12px; }
@@ -302,6 +319,10 @@ button.ghost:hover { background: #f1f3f9; }
 @media screen { .vb-progress input[type="range"] + .vb-bar { display: none; } }
 .vb-bar div { height: 100%; background: var(--c); border-radius: 99px; transition: width .3s ease; }
 .vb-pnum { font-weight: 800; font-size: 13px; min-width: 38px; text-align: right; color: color-mix(in srgb, var(--c) 70%, black); }
+.vb-weight { font-size: 12px; font-weight: 800; padding: 3px 8px; border-radius: 8px; color: color-mix(in srgb, var(--c) 75%, black); border: 1.5px solid color-mix(in srgb, var(--c) 40%, white); white-space: nowrap; }
+.vb .vb-weight-in { width: 64px; flex: none; min-width: 0; padding: 8px 6px; text-align: center; }
+.vb-weight-label { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 600; color: var(--vb-muted); }
+.vb-weight-warn { margin: 0 0 8px; font-size: 12px; font-weight: 600; color: #b06a00; }
 .vb-contrib { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }
 .vb-contrib-edit { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; width: 100%; }
 .vb-contrib-edit label { display: flex; align-items: center; gap: 4px; font-size: 14px; }
