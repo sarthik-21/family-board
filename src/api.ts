@@ -15,6 +15,10 @@ export type HistoryDay = {
   missed: { task_id: number; title: string; icon: string; time_of_day: string }[];
   stars: number;
 };
+export type DayBlock = { key: string; label: string; icon: string; hours: number; colour: string; fixed?: boolean; dev?: boolean };
+export type DayPart = { blocks: DayBlock[]; dev: { name: string; hours: number }[] };
+export type DayKind = "weekday" | "saturday" | "sunday";
+export type DayPlan = Record<DayKind, DayPart>;
 export type Today = { date: string; tasks: Task[]; balance: number };
 
 const PIN_KEY = "fb_parent_pin";
@@ -54,6 +58,8 @@ export const api = {
   complete: (taskId: number) => req<{ balance: number }>("POST", `/complete/${taskId}`),
   uncomplete: (taskId: number) => req<{ balance: number }>("DELETE", `/complete/${taskId}`),
   history: (memberId: number, from: string, to: string) => req<HistoryDay[]>("GET", `/history/${memberId}?from=${from}&to=${to}`),
+  dayPlan: (memberId: number) => req<DayPlan>("GET", `/day-plans/${memberId}`),
+  saveDayPlan: (memberId: number, plan: DayPlan) => req<DayPlan>("PUT", `/day-plans/${memberId}`, plan),
   rewards: () => req<Reward[]>("GET", "/rewards"),
   events: (from: string, to: string) =>
     req<CalEvent[]>("GET", `/events?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`),

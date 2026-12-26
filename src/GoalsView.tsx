@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { BOARD_SUB, useSubscription } from "./live";
+import DayBreakdown from "./DayBreakdown";
 import { api, getPin, setPin, type Contrib, type Goal, type GoalBoard, type GoalCategory, type Member } from "./api";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -144,6 +145,8 @@ export default function GoalsView({ members }: { members: Member[] }) {
       </header>
 
       {msg && <div className="banner error no-print" onClick={() => setMsg(null)}>{msg}</div>}
+
+      <DayBreakdown members={members} categories={board?.categories ?? []} canEdit={canEdit} />
 
       {isEmpty && (
         <div className="vb-board vb-start" style={{ ["--c" as string]: FAMILY.colour }}>

@@ -380,6 +380,79 @@ app.delete("/events/:id", parentOnly, async (c) => {
   return c.json({ ok: true });
 });
 
+// ---------- day breakdown (ideal 24h day per member, per day type) ----------
+type DayBlock = { key: string; label: string; icon: string; hours: number; colour: string; fixed?: boolean; dev?: boolean };
+type DayPart = { blocks: DayBlock[]; dev: { name: string; hours: number }[] };
+type DayKind = "weekday" | "saturday" | "sunday";
+type DayPlan = Record<DayKind, DayPart>;
+const DAY_KINDS: DayKind[] = ["weekday", "saturday", "sunday"];
+const SLEEP: DayBlock = { key: "sleep", label: "Sleep", icon: "😴", hours: 8, colour: "#5a63c4", fixed: true };
+const DEFAULT_DAY: DayPlan = {
+  // Mon–Fri: 8 sleep + 4 free/errands are non-negotiable; 8 office; 4 development toward goals
+  weekday: { blocks: [
+    SLEEP,
+    { key: "free", label: "Free time & errands", icon: "🧺", hours: 4, colour: "#4fa86a", fixed: true },
+    { key: "office", label: "Office job", icon: "💼", hours: 8, colour: "#3f8fc9" },
+    { key: "dev", label: "Development", icon: "🌱", hours: 4, colour: "#e07a5f", dev: true },
+  ], dev: [] },
+  // Saturday is a goal day: the 8 work hours become improvement time, the rest is free
+  saturday: { blocks: [
+    SLEEP,
+    { key: "improve", label: "Improvement (goal day)", icon: "🎯", hours: 8, colour: "#e07a5f", dev: true },
+    { key: "free", label: "Free time", icon: "🧺", hours: 8, colour: "#4fa86a" },
+  ], dev: [] },
+  // Sunday is completely free: sleep, relax, shop nearby
+  sunday: { blocks: [
+    SLEEP,
+    { key: "free", label: "Relax & shop nearby", icon: "🛍️", hours: 16, colour: "#4fa86a" },
+  ], dev: [] },
+};
+const hrs = (v: unknown) => Math.max(0, Math.min(24, Math.round((Number(v) || 0) * 4) / 4)); // quarter hours
+
+function cleanPart(x: Partial<DayPart> | undefined, fallback: DayPart): DayPart | string {
+  if (!x || !Array.isArray(x.blocks)) return fallback;
+  if (!x.blocks.length || x.blocks.length > 12) return "1–12 blocks per day";
+  const part: DayPart = {
+    blocks: x.blocks.map((b, i) => ({
+      key: String(b.key || `b${i}`).slice(0, 24),
+      label: String(b.label || "Block").trim().slice(0, 40),
+      icon: String(b.icon || "⏱️").slice(0, 8),
+      hours: hrs(b.hours),
+      colour: /^#[0-9a-f]{6}$/i.test(b.colour) ? b.colour : "#8f74c9",
+      fixed: !!b.fixed,
+      dev: !!b.dev,
+    })),
+    dev: (Array.isArray(x.dev) ? x.dev : []).filter((d) => d?.name).map((d) => ({ name: String(d.name).slice(0, 60), hours: hrs(d.hours) })).filter((d) => d.hours > 0),
+  };
+  const total = part.blocks.reduce((t, b) => t + b.hours, 0);
+  if (total > 24) return `That's ${total}h — a day only has 24`;
+  const devHours = part.blocks.filter((b) => b.dev).reduce((t, b) => t + b.hours, 0);
+  if (part.dev.reduce((t, d) => t + d.hours, 0) > devHours) return `Goal time is more than the ${devHours}h of development time`;
+  return part;
+}
+
+app.get("/day-plans/:memberId", async (c) => {
+  const row = await c.env.DB.prepare("SELECT plan FROM day_plans WHERE member_id = ?").bind(Number(c.req.param("memberId"))).first<{ plan: string }>();
+  const saved = row ? (JSON.parse(row.plan) as Partial<DayPlan>) : {};
+  return c.json(Object.fromEntries(DAY_KINDS.map((k) => [k, saved[k] ?? DEFAULT_DAY[k]])));
+});
+
+app.put("/day-plans/:memberId", parentOnly, async (c) => {
+  const b = await c.req.json<Partial<DayPlan>>();
+  const plan = {} as DayPlan;
+  for (const k of DAY_KINDS) {
+    const r = cleanPart(b[k], DEFAULT_DAY[k]);
+    if (typeof r === "string") return c.json({ error: `${k === "weekday" ? "Mon–Fri" : k[0].toUpperCase() + k.slice(1)}: ${r}` }, 400);
+    plan[k] = r;
+  }
+  await c.env.DB.prepare(
+    `INSERT INTO day_plans (member_id, plan) VALUES (?, ?)
+     ON CONFLICT (member_id) DO UPDATE SET plan = excluded.plan, updated_at = datetime('now')`
+  ).bind(Number(c.req.param("memberId")), JSON.stringify(plan)).run();
+  notifyChange(c, "GOALS");
+  return c.json(plan);
+});
+
 // ---------- yearly goals / vision board ----------
 const goalsChanged = createMiddleware<{ Bindings: Env }>(async (c, next) => {
   await next();
